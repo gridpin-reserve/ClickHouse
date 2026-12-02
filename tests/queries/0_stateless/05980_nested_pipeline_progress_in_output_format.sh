@@ -62,6 +62,9 @@ print_cte_progress "the same through Alias, framed" "${FRAMED}&async_insert=0" \
 print_cte_progress "the same through Distributed, framed" \
     "${FRAMED}&async_insert=0&distributed_foreground_insert=1&prefer_localhost_replica=1" \
     "INSERT INTO mv_distributed SELECT toUInt64(0)" read_rows 2
+# The `INSERT` of `CREATE ... AS SELECT` runs before the output format exists.
+print_cte_progress "CREATE TABLE AS SELECT, framed" "${FRAMED}" \
+    "CREATE TABLE created (n UInt64) ENGINE = Memory AS SELECT number FROM numbers(10)" read_rows 10
 
 print_insert_progress()
 {

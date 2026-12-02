@@ -3,6 +3,7 @@ recursive CTE, framed	1
 recursive CTE in a materialized view, framed	1
 the same through Alias, framed	1
 the same through Distributed, framed	1
+CREATE TABLE AS SELECT, framed	1
 sync INSERT SELECT, framed	100000	100000
 async INSERT SELECT, framed	10	10
 async INSERT SELECT with fallback, framed	32	32

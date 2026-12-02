@@ -863,11 +863,14 @@ static void addExistingProgressToOutputFormat(OutputFormatPtr format, const Cont
     auto element_id = context->getProcessListElementSafe();
     if (element_id)
     {
-        /// While preparing the query there might have been progress (for example in subscalar subqueries) so add it here
+        /// While preparing the query there might have been progress (for example in subscalar subqueries,
+        /// or the `INSERT` of `CREATE ... AS SELECT`) so add it here
         auto current_progress = element_id->getProgressIn();
-        Progress read_progress{current_progress.read_rows, current_progress.read_bytes, current_progress.total_rows_to_read};
-        if (!read_progress.empty())
-            format->setProgress(std::move(read_progress));
+        Progress existing_progress{current_progress.read_rows, current_progress.read_bytes, current_progress.total_rows_to_read};
+        auto current_progress_out = element_id->getProgressOut();
+        existing_progress.incrementPiecewiseAtomically(Progress(WriteProgress(current_progress_out.written_rows, current_progress_out.written_bytes)));
+        if (!existing_progress.empty())
+            format->setProgress(std::move(existing_progress));
 
         /// Update the start of the statistics to use the start of the query, and not the creation of the format class
         format->setStartTime(element_id->getQueryCPUStartTime(), true);
