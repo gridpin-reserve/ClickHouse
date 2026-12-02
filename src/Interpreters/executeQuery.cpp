@@ -4771,6 +4771,33 @@ void setFramingQueues(IFramingFormat & framing, const ContextMutablePtr & contex
             queues.profile_events_queue, getFQDNOrHostName(), context->getSettingsRef()[Setting::interactive_delay]);
 }
 
+/// The output format is created after the query is interpreted, but the contexts copied during
+/// interpretation (nested pipelines, sinks running their own `INSERT`) already hold the progress callback.
+class OutputFormatForProgress
+{
+public:
+    void set(OutputFormatPtr format_)
+    {
+        std::lock_guard lock(mutex);
+        format = std::move(format_);
+    }
+
+    void onProgress(const Progress & progress)
+    {
+        OutputFormatPtr current;
+        {
+            std::lock_guard lock(mutex);
+            current = format;
+        }
+        if (current)
+            current->onProgress(progress);
+    }
+
+private:
+    std::mutex mutex;
+    OutputFormatPtr format;
+};
+
 }
 
 std::future<void> executeQueryInBackground(std::string_view query, ContextMutablePtr context)
@@ -5072,6 +5099,22 @@ void executeQuery(
     };
     auto implicit_tcl_executor = std::make_shared<ImplicitTransactionControlExecutor>();
 
+    /// Everything that reports progress through the context reaches the output format too, not only the
+    /// caller's callback (`X-ClickHouse-Summary`), so the format sees the same counters as the summary.
+    const auto caller_progress_callback = context->getProgressCallback();
+    auto output_format_for_progress = std::make_shared<OutputFormatForProgress>();
+    context->setProgressCallback([caller_progress_callback, output_format_for_progress](const Progress & progress)
+    {
+        if (caller_progress_callback)
+            caller_progress_callback(progress);
+        output_format_for_progress->onProgress(progress);
+    });
+    /// The context may serve the next query (startup scripts), and the format must not outlive the response.
+    SCOPE_EXIT({
+        output_format_for_progress->set(nullptr);
+        context->setProgressCallback(caller_progress_callback);
+    });
+
     try
     {
         streams = executeQueryImpl(begin, end, context, flags, QueryProcessingStage::Complete, istr, ast, implicit_tcl_executor, http_continue_callback, result_details);
@@ -5182,13 +5225,8 @@ void executeQuery(
         /// Route progress to the framing format so `progress` packets are emitted during execution
         /// (relevant for a long-running `INSERT`); the logs and profile events accumulated in the
         /// queues are drained when the framing format is finalized after the query-finish logging.
-        auto previous_progress_callback = context->getProgressCallback();
-        pipeline.setProgressCallback([captured_output_format = output_format, previous_progress_callback] (const Progress & progress)
-        {
-            if (previous_progress_callback)
-                previous_progress_callback(progress);
-            captured_output_format->onProgress(progress);
-        });
+        output_format_for_progress->set(output_format);
+        pipeline.setProgressCallback(context->getProgressCallback());
 
         result_details.content_type = framing->getContentType();
         result_details.framed = true;
@@ -5256,16 +5294,9 @@ void executeQuery(
 
             output_format->setAutoFlush();
 
-            /// Save previous progress callback if any. TODO Do it more conveniently.
-            auto previous_progress_callback = context->getProgressCallback();
-
-            /// NOTE Progress callback takes shared ownership of 'out'.
-            pipeline.setProgressCallback([output_format, previous_progress_callback] (const Progress & progress)
-            {
-                if (previous_progress_callback)
-                    previous_progress_callback(progress);
-                output_format->onProgress(progress);
-            });
+            /// NOTE The progress callback takes shared ownership of 'out' until this function returns.
+            output_format_for_progress->set(output_format);
+            pipeline.setProgressCallback(context->getProgressCallback());
 
             result_details.content_type = output_format->getFraming()
                 ? output_format->getFraming()->getContentType()
@@ -5358,7 +5389,8 @@ void executeQuery(
             ///   4. run the HTTP `query_finish_callback`, which closes the response stream.
             finishExecutedQuery(streams, [&]()
             {
-                auto progress_callback = context->getProgressCallback();
+                /// The final counters go to `writeFinalProgress` below, not to `onProgress` once more.
+                auto progress_callback = caller_progress_callback;
 
                 /// Forward the final progress flush (`result_rows` / `result_bytes` / `memory_usage`)
                 /// to the framing format too, so the framed stream ends with a `progress` packet
@@ -5451,7 +5483,7 @@ void executeQuery(
             {
                 /// Flush the progress (result_rows/result_bytes) before query_finish_callback sends the final HTTP header,
                 /// so the X-ClickHouse-Summary header is correct.
-                flushQueryProgress(streams, pulling_pipeline, context->getProgressCallback(), context->getProcessListElement());
+                flushQueryProgress(streams, pulling_pipeline, caller_progress_callback, context->getProcessListElement());
                 query_finish_callback();
             };
         }
